@@ -309,7 +309,9 @@ struct ContentView: View {
                 .formStyle(.grouped)
                 .scrollDisabled(true)
             }
-            .padding(20)
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 20)
         }
         .scrollEdgeEffectStyle(.soft, for: .all)
     }
@@ -467,64 +469,80 @@ private struct BottomActionBar: View {
     @ObservedObject var logState: LogState
 
     var body: some View {
-        HStack(spacing: 10) {
-            Button {
-                logState.copyAll()
-            } label: {
-                Label(
-                    logState.copiedToast
-                        ? AppLanguage.tr("Скопировано", "Copied")
-                        : AppLanguage.tr("Копировать лог", "Copy Log"),
-                    systemImage: logState.copiedToast ? "checkmark" : "doc.on.doc"
-                )
-            }
-            .buttonStyle(.glass)
-            .disabled(logState.entries.isEmpty)
-
-            if !model.env.runningGmodPIDs.isEmpty || model.env.staleLockfiles > 0 {
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 10) {
                 Button {
-                    model.confirmFixHang = true
+                    logState.copyAll()
                 } label: {
-                    Label(AppLanguage.tr("Снять зависание", "Fix Hang"), systemImage: "bolt.slash")
+                    Label(
+                        logState.copiedToast
+                            ? AppLanguage.tr("Скопировано", "Copied")
+                            : AppLanguage.tr("Копировать лог", "Copy Log"),
+                        systemImage: logState.copiedToast ? "checkmark" : "doc.on.doc"
+                    )
                 }
                 .buttonStyle(.glass)
-            }
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .disabled(logState.entries.isEmpty)
 
-            Spacer()
+                if !model.env.runningGmodPIDs.isEmpty || model.env.staleLockfiles > 0 {
+                    Button {
+                        model.confirmFixHang = true
+                    } label: {
+                        Label(AppLanguage.tr("Снять зависание", "Fix Hang"), systemImage: "bolt.slash")
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
+                }
 
-            if model.phase.isBusy {
-                Button(AppLanguage.tr("Отмена", "Cancel")) {
-                    model.cancel()
-                }
-                .buttonStyle(.glass)
-            } else if model.env.pendingFiles == 0 && model.env.gmodPath != nil {
-                Button(AppLanguage.tr("Перепроверить", "Re-check")) {
-                    model.checkOnly()
-                }
-                .buttonStyle(.glass)
+                Spacer()
 
-                Button {
-                    model.launchGmod()
-                } label: {
-                    Label(AppLanguage.tr("Запустить Garry's Mod", "Launch Garry's Mod"), systemImage: "play.fill")
-                }
-                .buttonStyle(.glassProminent)
-            } else {
-                Button(AppLanguage.tr("Проверить", "Check")) {
-                    model.checkOnly()
-                }
-                .buttonStyle(.glass)
+                if model.phase.isBusy {
+                    Button(AppLanguage.tr("Отмена", "Cancel")) {
+                        model.cancel()
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
+                } else if model.env.pendingFiles == 0 && model.env.gmodPath != nil {
+                    Button(AppLanguage.tr("Перепроверить", "Re-check")) {
+                        model.checkOnly()
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
 
-                Button {
-                    model.installAndPatch()
-                } label: {
-                    Label(AppLanguage.tr("Установить и пропатчить", "Install & Patch"), systemImage: "arrow.down.circle.fill")
+                    Button {
+                        model.launchGmod()
+                    } label: {
+                        Label(AppLanguage.tr("Запустить Garry's Mod", "Launch Garry's Mod"), systemImage: "play.fill")
+                    }
+                    .buttonStyle(.glassProminent)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
+                } else {
+                    Button(AppLanguage.tr("Проверить", "Check")) {
+                        model.checkOnly()
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
+
+                    Button {
+                        model.installAndPatch()
+                    } label: {
+                        Label(AppLanguage.tr("Установить и пропатчить", "Install & Patch"), systemImage: "arrow.down.circle.fill")
+                    }
+                    .buttonStyle(.glassProminent)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
                 }
-                .buttonStyle(.glassProminent)
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.vertical, 12)
     }
 }
 
