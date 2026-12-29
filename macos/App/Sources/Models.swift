@@ -132,6 +132,8 @@ struct AppSettings: Codable, Equatable {
     var autoCheckOnLaunch: Bool = true
     var autoCheckUpdates: Bool = true
     var hapticsEnabled: Bool = true
+    var luaHotReloadEnabled: Bool = false
+    var luaHotReloadPath: String = ""
 }
 
 struct EnvironmentSnapshot: Equatable {

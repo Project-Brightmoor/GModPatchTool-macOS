@@ -44,13 +44,14 @@
   - See [#188](https://github.com/solsticegamestudios/GModPatchTool/issues/188) for why we don't turn these on by default
 
 ### macOS
-- Native SwiftUI macOS 27.3+ interface (`macos/App`) paired with the universal2 (`arm64` + `x86_64`) Rust patching engine (`gmodpatchtool-core`).
+- Native SwiftUI macOS 27.3+ interface (`macos/App`) paired with a pure **`arm64`** Rust patching engine (`gmodpatchtool-core`) by default — no `x86_64` slice inside the `.app` bundle, so macOS 27.3 shows zero macOS 28 Rosetta deprecation warnings. (`universal` and `x86_64` targets remain available via `scripts/package-macos.sh`.)
 - Atomic temp-file + `rename` replacement for Mach-O binaries, quarantine attribute cleanup, and conditional ad-hoc re-signing preserving entitlements.
-- Pre-warms [Rosetta](https://en.wikipedia.org/wiki/Rosetta_(software)) translations only for libraries patched during the current run, each in an isolated subprocess (skip with `--skip-rosetta-prewarm`).
+- Optional **Lua Hot-Reload** (`FSEvents` watcher + opt-in `gmodpatchtool_hotreload` dev bridge addon using `CompileString`) to bypass macOS Source Engine autorefresh bugs in singleplayer and local listen servers.
+- Pre-warms [Rosetta](https://en.wikipedia.org/wiki/Rosetta_(software)) translations only when using a `universal`/`x86_64` build and only for libraries patched during the current run (skip with `--skip-rosetta-prewarm`).
 - Built-in clean-exit helper to terminate hung `gmod` / `hl2_osx` / `gmod Helper*` processes and remove stale CEF `Singleton*` lockfiles without touching `addons/`, `cfg/`, `data/`, or `workshop/`.
-- Build from source (requires Rust with `aarch64-apple-darwin` and `x86_64-apple-darwin` targets, `git-lfs`, and Xcode Command Line Tools):
+- Build from source (requires Rust with `aarch64-apple-darwin`, `git-lfs`, and Xcode Command Line Tools):
   ```sh
-  CREATE_DMG=1 ./scripts/package-macos.sh universal
+  CREATE_DMG=1 ./scripts/package-macos.sh arm64
   ```
 - Ad-hoc signed builds require stripping the quarantine flag after download:
   ```sh

@@ -488,9 +488,12 @@ final class AppModel: ObservableObject {
     @Published var confirmFixHang: Bool = false
     @Published var updateAvailableVersion: String?
     @Published var noticeBanner: String?
+    @Published var hotReloadBridgeInstalled: Bool = false
+    @Published var lastHotReloadStatus: String?
 
     let logState = LogState()
     private let runner = PatchRunner()
+    private var luaWatcher: LuaFSEventsWatcher?
     private var didBootstrap = false
 
     init() {
@@ -540,6 +543,8 @@ final class AppModel: ObservableObject {
                 self.env.staleLockfiles = locks
                 self.env.freeDiskBytes = free
                 if let addons { self.env.addonsCount = addons }
+                self.hotReloadBridgeInstalled = LuaHotReloadBridge.isInstalled(gmodPath: currentGmod)
+                self.syncLuaWatcher()
             }
         }
     }
@@ -600,6 +605,8 @@ final class AppModel: ObservableObject {
             env.addonsCount = SystemInspector.countAddons(gmodPath: path)
             env.staleLockfiles = SystemInspector.countStaleLockfiles(gmodPath: path)
             env.freeDiskBytes = SystemInspector.freeDiskBytes(atPath: path)
+            hotReloadBridgeInstalled = LuaHotReloadBridge.isInstalled(gmodPath: path)
+            syncLuaWatcher()
         case .cachePath(let path):
             cachePath = path
         case .summary(let pending, let total, let branch):
@@ -684,6 +691,89 @@ final class AppModel: ObservableObject {
             saveSettings()
             refreshEnvironment()
             checkOnly()
+        }
+    }
+
+    func chooseHotReloadFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = AppLanguage.tr("Выбрать", "Choose")
+        panel.message = AppLanguage.tr(
+            "Выберите папку аддона или garrysmod/addons для отслеживания .lua.",
+            "Choose an addon folder or garrysmod/addons to watch for .lua changes."
+        )
+        if panel.runModal() == .OK, let url = panel.url {
+            settings.luaHotReloadPath = url.path
+            saveSettings()
+            syncLuaWatcher()
+        }
+    }
+
+    func installHotReloadBridge() {
+        guard let gmodPath = env.gmodPath else { return }
+        do {
+            try LuaHotReloadBridge.install(gmodPath: gmodPath)
+            hotReloadBridgeInstalled = true
+            noticeBanner = AppLanguage.tr(
+                "Мост Lua Hot-Reload установлен в garrysmod/addons/gmodpatchtool_hotreload.",
+                "Lua Hot-Reload bridge installed in garrysmod/addons/gmodpatchtool_hotreload."
+            )
+            Haptics.perform(.alignment, enabled: settings.hapticsEnabled)
+            syncLuaWatcher()
+        } catch {
+            errorMessage = error.localizedDescription
+            phase = .failed
+        }
+    }
+
+    func removeHotReloadBridge() {
+        guard let gmodPath = env.gmodPath else { return }
+        do {
+            settings.luaHotReloadEnabled = false
+            saveSettings()
+            syncLuaWatcher()
+            try LuaHotReloadBridge.remove(gmodPath: gmodPath)
+            hotReloadBridgeInstalled = false
+            lastHotReloadStatus = nil
+            noticeBanner = AppLanguage.tr(
+                "Мост Lua Hot-Reload удалён.",
+                "Lua Hot-Reload bridge removed."
+            )
+        } catch {
+            errorMessage = error.localizedDescription
+            phase = .failed
+        }
+    }
+
+    func syncLuaWatcher() {
+        luaWatcher?.stop()
+        luaWatcher = nil
+
+        guard settings.luaHotReloadEnabled,
+              let gmodPath = env.gmodPath,
+              LuaHotReloadBridge.isInstalled(gmodPath: gmodPath) else {
+            return
+        }
+
+        let targetPath: String
+        if !settings.luaHotReloadPath.trimmingCharacters(in: .whitespaces).isEmpty {
+            targetPath = settings.luaHotReloadPath
+        } else {
+            targetPath = URL(fileURLWithPath: gmodPath).appendingPathComponent("garrysmod/addons").path
+        }
+
+        guard FileManager.default.fileExists(atPath: targetPath) else { return }
+
+        luaWatcher = LuaFSEventsWatcher(gmodPath: gmodPath, watchPath: targetPath) { [weak self] luaPath, realm in
+            let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let msg = "[\(stamp)] \(realm.rawValue.uppercased()): \(luaPath)"
+                self.lastHotReloadStatus = msg
+                self.logState.append(level: .accent, text: "HotReload \(msg)")
+            }
         }
     }
 }

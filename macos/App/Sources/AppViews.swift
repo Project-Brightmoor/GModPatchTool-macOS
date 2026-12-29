@@ -250,6 +250,61 @@ struct ContentView: View {
                             )
                         )
                     }
+
+                    Section {
+                        LabeledContent(AppLanguage.tr("Dev-мост в GMod", "Dev Bridge in GMod")) {
+                            HStack(spacing: 8) {
+                                Text(
+                                    model.hotReloadBridgeInstalled
+                                        ? AppLanguage.tr("Установлен", "Installed")
+                                        : AppLanguage.tr("Не установлен", "Not installed")
+                                )
+                                .foregroundStyle(model.hotReloadBridgeInstalled ? .green : .secondary)
+
+                                if model.env.gmodPath != nil {
+                                    if model.hotReloadBridgeInstalled {
+                                        Button(AppLanguage.tr("Удалить", "Remove")) {
+                                            model.removeHotReloadBridge()
+                                        }
+                                    } else {
+                                        Button(AppLanguage.tr("Установить", "Install")) {
+                                            model.installHotReloadBridge()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Toggle(
+                            AppLanguage.tr("Отслеживать изменения .lua (FSEvents)", "Watch .lua changes (FSEvents)"),
+                            isOn: Binding(
+                                get: { model.settings.luaHotReloadEnabled },
+                                set: {
+                                    model.settings.luaHotReloadEnabled = $0
+                                    model.saveSettings()
+                                    model.syncLuaWatcher()
+                                }
+                            )
+                        )
+                        .disabled(!model.hotReloadBridgeInstalled)
+
+                        if let last = model.lastHotReloadStatus {
+                            LabeledContent(AppLanguage.tr("Последняя перезагрузка", "Last Reload")) {
+                                Text(last)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                    } header: {
+                        Text(AppLanguage.tr("Lua Hot-Reload (обход бага autorefresh на macOS)", "Lua Hot-Reload (macOS autorefresh fix)"))
+                    } footer: {
+                        Text(AppLanguage.tr(
+                            "Работает через FSEvents + CompileString: при сохранении .lua свежий код сразу выполняется в одиночной игре и на локальном listen-сервере без перезапуска.",
+                            "Uses FSEvents + CompileString to execute freshly saved .lua files immediately in singleplayer and local listen servers."
+                        ))
+                    }
                 }
                 .formStyle(.grouped)
                 .scrollDisabled(true)

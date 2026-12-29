@@ -6,7 +6,7 @@ cd "$ROOT_DIR"
 
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 SDK_PATH="$(xcrun --show-sdk-path)"
-ARCH_MODE="${1:-universal}" # universal | arm64 | x86_64
+ARCH_MODE="${1:-arm64}" # arm64 (default, zero macOS 28 warning) | universal | x86_64
 SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 OUT_DIR="$ROOT_DIR/dist"
 APP_DIR="$OUT_DIR/GModPatchTool.app"
@@ -24,6 +24,10 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 
 export MACOSX_DEPLOYMENT_TARGET=11.0
 case "$ARCH_MODE" in
+  arm64)
+    cargo build --release --locked --target aarch64-apple-darwin
+    cp "$ROOT_DIR/target/aarch64-apple-darwin/release/gmodpatchtool" "$MACOS_DIR/gmodpatchtool-core"
+    ;;
   universal)
     cargo build --release --locked --target aarch64-apple-darwin
     cargo build --release --locked --target x86_64-apple-darwin
@@ -32,16 +36,12 @@ case "$ARCH_MODE" in
       "$ROOT_DIR/target/aarch64-apple-darwin/release/gmodpatchtool" \
       "$ROOT_DIR/target/x86_64-apple-darwin/release/gmodpatchtool"
     ;;
-  arm64)
-    cargo build --release --locked --target aarch64-apple-darwin
-    cp "$ROOT_DIR/target/aarch64-apple-darwin/release/gmodpatchtool" "$MACOS_DIR/gmodpatchtool-core"
-    ;;
   x86_64)
     cargo build --release --locked --target x86_64-apple-darwin
     cp "$ROOT_DIR/target/x86_64-apple-darwin/release/gmodpatchtool" "$MACOS_DIR/gmodpatchtool-core"
     ;;
   *)
-    echo "Usage: $0 [universal|arm64|x86_64]" >&2
+    echo "Usage: $0 [arm64|universal|x86_64]" >&2
     exit 1
     ;;
 esac

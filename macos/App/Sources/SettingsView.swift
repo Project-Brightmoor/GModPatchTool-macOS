@@ -78,6 +78,31 @@ struct SettingsView: View {
                             "Stale Singleton* lockfiles are still removed even when cache clearing is disabled."
                         ))
                     }
+
+                    Section(AppLanguage.tr("Lua Hot-Reload", "Lua Hot-Reload")) {
+                        LabeledContent(AppLanguage.tr("Отслеживаемая папка", "Watched Folder")) {
+                            Text(
+                                model.settings.luaHotReloadPath.isEmpty
+                                    ? AppLanguage.tr("garrysmod/addons (по умолчанию)", "garrysmod/addons (default)")
+                                    : (model.settings.luaHotReloadPath as NSString).abbreviatingWithTildeInPath
+                            )
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            Button(AppLanguage.tr("Выбрать папку…", "Choose Folder…")) {
+                                model.chooseHotReloadFolder()
+                            }
+                            if !model.settings.luaHotReloadPath.isEmpty {
+                                Button(AppLanguage.tr("Сбросить", "Reset")) {
+                                    model.settings.luaHotReloadPath = ""
+                                    model.saveSettings()
+                                    model.syncLuaWatcher()
+                                }
+                            }
+                        }
+                    }
                 }
                 .formStyle(.grouped)
             }
