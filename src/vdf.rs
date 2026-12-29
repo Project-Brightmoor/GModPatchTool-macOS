@@ -18,6 +18,7 @@ pub enum Error {
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 
 pub fn from_str_with_key<'de, T: Deserialize<'de>>(s: &'de str) -> Result<(T, Cow<'de, str>)> {
+	let s = s.strip_prefix('\u{FEFF}').unwrap_or(s);
 	let vdf = keyvalues_serde::parser::parse(s)
 		.map(Vdf::from)
 		.map_err(Box::new)

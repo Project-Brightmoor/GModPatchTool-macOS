@@ -1,11 +1,11 @@
 use crate::*;
-use clap::{CommandFactory, Parser};
 use clap::error::ErrorKind;
-use std::time::Instant;
+use clap::{CommandFactory, Parser};
 use qbsdiff::Bsdiff;
-use std::sync::Mutex;
-use std::ops::Deref;
 use serde::ser::Serialize;
+use std::io::BufWriter;
+use std::sync::Mutex;
+use std::time::Instant;
 
 #[derive(Parser, Debug)]
 #[command(version)]
@@ -23,234 +23,244 @@ struct Args {
 	original_dest: PathBuf,
 
 	/// Path for where to copy the compressed versions of the Symbol files
-	symbol_dest: PathBuf
+	symbol_dest: PathBuf,
 }
 
-fn get_files_recursive(source: &str, path_base: String, files: &mut HashMap<String, HashMap<String, PathBuf>>, dir_path: PathBuf) {
-	for entry in std::fs::read_dir(dir_path).unwrap() {
-		let entry = entry.unwrap();
+fn is_mach_o_executable(bytes: &[u8]) -> bool {
+	if bytes.len() < 4 {
+		return false;
+	}
+
+	let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
+
+	// Thin Mach-O (32-bit / 64-bit, LE / BE)
+	if matches!(
+		magic,
+		[0xCF, 0xFA, 0xED, 0xFE] // MH_MAGIC_64
+			| [0xCE, 0xFA, 0xED, 0xFE] // MH_MAGIC
+			| [0xFE, 0xED, 0xFA, 0xCF] // MH_CIGAM_64
+			| [0xFE, 0xED, 0xFA, 0xCE] // MH_CIGAM
+	) {
+		return true;
+	}
+
+	// Fat / Universal Mach-O (32-bit / 64-bit).
+	// Java .class files share 0xCAFEBABE, so verify nfat_arch is in a plausible range (1..=20)
+	// rather than a classfile minor/major version (e.g. >= 45).
+	if matches!(magic, [0xCA, 0xFE, 0xBA, 0xBE] | [0xCA, 0xFE, 0xBA, 0xBF]) && bytes.len() >= 8 {
+		let nfat_arch = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+		return (1..=20).contains(&nfat_arch);
+	}
+	if matches!(magic, [0xBE, 0xBA, 0xFE, 0xCA] | [0xBF, 0xBA, 0xFE, 0xCA]) && bytes.len() >= 8 {
+		let nfat_arch = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+		return (1..=20).contains(&nfat_arch);
+	}
+
+	false
+}
+
+fn is_executable_file(fixed: &[u8]) -> bool {
+	// MZ (Windows PE/DOS)
+	if fixed.starts_with(b"MZ") {
+		return true;
+	}
+	// ELF (Linux)
+	if fixed.starts_with(&[0x7F, b'E', b'L', b'F']) {
+		return true;
+	}
+	// Mach-O (macOS thin & universal)
+	if is_mach_o_executable(fixed) {
+		return true;
+	}
+	// Shebang scripts (hl2_osx, hl2.sh)
+	if fixed.starts_with(b"#!") {
+		return true;
+	}
+
+	false
+}
+
+fn get_files_recursive(
+	source: &str,
+	path_base: &str,
+	files: &mut HashMap<String, HashMap<String, PathBuf>>,
+	dir_path: &Path,
+) -> Result<(), String> {
+	let entries = fs::read_dir(dir_path)
+		.map_err(|error| format!("Failed to read directory {}: {error}", dir_path.display()))?;
+
+	for entry in entries {
+		let entry = entry
+			.map_err(|error| format!("Failed to read directory entry in {}: {error}", dir_path.display()))?;
 		let entry_path = entry.path();
-		let entry_filename = entry.file_name().into_string().unwrap();
+		let file_type = entry
+			.file_type()
+			.map_err(|error| format!("Failed to inspect {}: {error}", entry_path.display()))?;
+
+		// Skip symlinks to prevent directory recursion loops
+		if file_type.is_symlink() {
+			continue;
+		}
+
+		let entry_filename = entry
+			.file_name()
+			.into_string()
+			.map_err(|name| format!("Non-UTF-8 file name in {}: {name:?}", dir_path.display()))?;
 
 		// TODO: Move gmod-update.txt from these directories
-		if entry_filename != "gmod-update.txt" {
-			let source = if entry_filename.ends_with(".sym") { "symbol" } else { source };
-			let entry_filename = if let Some(entry_filename) = entry_filename.strip_suffix(".sym") { entry_filename.to_string() } else { entry_filename };
-			let entry_relative_path_str = if path_base.is_empty() { entry_filename } else { format!("{path_base}/{entry_filename}") };
+		if entry_filename == "gmod-update.txt" {
+			continue;
+		}
 
-			if entry_path.is_dir() {
-				get_files_recursive(source, entry_relative_path_str, files, entry_path);
-			} else if entry_path.is_file() {
-				// Files must sit under platform/branch/ or the manifest build misfiles them
-				if entry_relative_path_str.split("/").count() < 3 {
-					println!("Unexpected file outside a platform/branch directory: {}", entry_path.to_string_lossy());
-					println!("FATAL ERROR, EXITING...");
-					std::process::exit(1);
-				}
+		if file_type.is_dir() {
+			let next_base = if path_base.is_empty() {
+				entry_filename
+			} else {
+				format!("{path_base}/{entry_filename}")
+			};
+			get_files_recursive(source, &next_base, files, &entry_path)?;
+		} else if file_type.is_file() {
+			// Only strip .sym on regular files (never on directories like .dSYM bundles)
+			let (entry_source, clean_name) = match entry_filename.strip_suffix(".sym") {
+				Some(stripped) => ("symbol", stripped.to_string()),
+				None => (source, entry_filename),
+			};
+			let rel_path = if path_base.is_empty() {
+				clean_name
+			} else {
+				format!("{path_base}/{clean_name}")
+			};
 
-				let file_hashmap = files.get_mut(&entry_relative_path_str);
-
-				match file_hashmap {
-					Some(file_hashmap) => {
-						file_hashmap.insert(source.to_string(), entry_path);
-					},
-					None => {
-						files.insert(entry_relative_path_str, HashMap::from([
-							(source.to_string(), entry_path)
-						]));
-					}
-				}
+			// Files must sit under platform/branch/ or the manifest build misfiles them
+			if rel_path.split('/').count() < 3 || !is_safe_relative_path(&rel_path) {
+				return Err(format!(
+					"Unexpected file outside a valid platform/branch directory: {}",
+					entry_path.display()
+				));
 			}
+
+			files
+				.entry(rel_path)
+				.or_default()
+				.insert(entry_source.to_string(), entry_path);
 		}
 	}
+
+	Ok(())
 }
 
-fn hash_diff_compress_file(patch_dest: PathBuf, filename: &String, file_paths: &HashMap<String, PathBuf>, original_dest: PathBuf, symbol_dest: PathBuf) -> Result<(f64, IndexMap<String, String>), (bool, String)> {
+fn atomic_compress_file(src: &Path, dst: &Path) -> Result<(), String> {
+	let parent = dst
+		.parent()
+		.ok_or_else(|| format!("Destination has no parent: {}", dst.display()))?;
+	let label = dst
+		.file_name()
+		.and_then(|n| n.to_str())
+		.unwrap_or("zst");
+	let mut temp = TempFile::new_in(parent, label).map_err(|e| e.to_string())?;
+	let input = File::open(src).map_err(|e| e.to_string())?;
+	{
+		let writer = BufWriter::with_capacity(HASH_BUF_SIZE, temp.file_mut());
+		zstd::stream::copy_encode(input, writer, 0).map_err(|e| e.to_string())?;
+	}
+	temp.sync_and_persist(dst).map_err(|e| e.to_string())
+}
+
+fn hash_diff_compress_file(
+	patch_dest: &Path,
+	filename: &str,
+	file_paths: &HashMap<String, PathBuf>,
+	original_dest: &Path,
+	symbol_dest: &Path,
+) -> Result<(f64, IndexMap<String, String>), (bool, String)> {
 	let now = Instant::now();
 	let mut hashes: IndexMap<String, String> = IndexMap::new();
 
 	let original_src = file_paths.get("original");
 	let fixed_src = file_paths.get("fixed");
 	let symbol_src = file_paths.get("symbol");
-	let original_hash = if let Some(original_src) = original_src { get_file_hash(original_src) } else { Ok("null".to_string()) };
-	let fixed_hash = if let Some(fixed_src) = fixed_src { get_file_hash(fixed_src) } else { Ok("null".to_string()) };
-
-	if let Err(original_hash) = original_hash {
-		return Err((true, original_hash));
-	}
-	if let Err(fixed_hash) = fixed_hash {
-		return Err((true, fixed_hash));
-	}
-
-	let original_hash = original_hash.unwrap();
-	let fixed_hash = fixed_hash.unwrap();
+	let original_hash = match original_src {
+		Some(path) => get_file_hash(path).map_err(|e| (true, e))?,
+		None => "null".to_string(),
+	};
+	let fixed_hash = match fixed_src {
+		Some(path) => get_file_hash(path).map_err(|e| (true, e))?,
+		None => "null".to_string(),
+	};
 
 	if original_hash == fixed_hash {
 		return Err((false, "Skipped: Original hash matches Fixed hash".to_string()));
 	}
 
-	// Create patch file
-	// Skip entirely if the "fixed" version is just deleting the file
-	// If the original file doesn't exist, we "generate" the patch against an empty file
+	// Create patch file (skip if fixed version deletes the file)
 	if fixed_hash != "null" {
-		let original = if let Some(original_src) = original_src { std::fs::read(original_src) } else { Ok(Vec::new()) };
-		let fixed = if let Some(fixed_src) = fixed_src { std::fs::read(fixed_src) } else { Ok(Vec::new()) };
+		let original = match original_src {
+			Some(path) => fs::read(path).map_err(|e| (true, e.to_string()))?,
+			None => Vec::new(),
+		};
+		let fixed = match fixed_src {
+			Some(path) => fs::read(path).map_err(|e| (true, e.to_string()))?,
+			None => Vec::new(),
+		};
 
-		if let Err(original) = original {
-			return Err((true, original.to_string()));
-		}
-		if let Err(fixed) = fixed {
-			return Err((true, fixed.to_string()));
-		}
-
-		let original = original.unwrap();
-		let fixed = fixed.unwrap();
-
-		// A git-lfs pointer means LFS wasn't checked out; diffing it would ship corruption to every user
-		if original.starts_with(b"version https://git-lfs") || fixed.starts_with(b"version https://git-lfs") {
-			return Err((true, "git-lfs pointer file (is git-lfs installed and checked out?)".to_string()));
-		}
-
-		// Figure out if the fixed file is an executable, and if so, mark it
-		let mut executable = false;
-
-		// MZ (Windows, technically DOS but not going to dig for PE header)
-		// 0x4D 0x5A
-		if fixed.starts_with(b"MZ") {
-			executable = true;
+		// A git-lfs pointer means LFS wasn't checked out; diffing it would ship corruption
+		if original.starts_with(b"version https://git-lfs")
+			|| fixed.starts_with(b"version https://git-lfs")
+		{
+			return Err((
+				true,
+				"git-lfs pointer file (is git-lfs installed and checked out?)".to_string(),
+			));
 		}
 
-		// ELF (Linux)
-		// 0x7F 0x45 0x4C 0x46
-		if fixed.starts_with(&[0x7F, b'E', b'L', b'F']) {
-			executable = true;
+		if is_executable_file(&fixed) {
+			hashes.insert("executable".to_string(), "true".to_string());
 		}
 
-		// Mach-O (macOS): thin 64-bit and fat/universal
-		// 0xCF 0xFA 0xED 0xFE (thin) / 0xCA 0xFE 0xBA 0xBE (fat)
-		if fixed.starts_with(&[0xCF, 0xFA, 0xED, 0xFE]) || fixed.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE]) {
-			executable = true;
-		}
+		let patch_filename = format!("{filename}.bsdiff");
+		let file_parts: Vec<&str> = patch_filename.split('/').collect();
+		let patch_file_path = extend_pathbuf_and_return(patch_dest.to_path_buf(), &file_parts);
+		let patch_dir = patch_file_path
+			.parent()
+			.ok_or_else(|| (true, "Patch path has no parent".to_string()))?;
 
-		// Shebang scripts (hl2_osx, hl2.sh)
-		// 0x23 0x21
-		if fixed.starts_with(b"#!") {
-			executable = true;
-		}
+		let mut temp_patch = TempFile::new_in(patch_dir, "bsdiff").map_err(|e| (true, e.to_string()))?;
+		let patch_hash = {
+			let buffered = BufWriter::with_capacity(HASH_BUF_SIZE, temp_patch.file_mut());
+			let mut hashing_writer = HashingWriter::new(buffered);
+			Bsdiff::new(&original, &fixed)
+				.compare(&mut hashing_writer)
+				.map_err(|e| (true, e.to_string()))?;
+			let (mut buffered, hash, _) = hashing_writer.into_parts();
+			buffered.flush().map_err(|e| (true, e.to_string()))?;
+			hash
+		};
 
-		if executable {
-			hashes.insert("executable".to_string(), executable.to_string());
-		}
+		drop(original);
+		drop(fixed);
 
-		let mut patch = Vec::new();
-		let diff_result = Bsdiff::new(&original, &fixed).compare(std::io::Cursor::new(&mut patch));
-
-		if let Err(diff_result) = diff_result {
-			return Err((true, diff_result.to_string()));
-		}
-
-		// Free original/fixed memory before writing the patch file (which might take a while)
-		std::mem::drop(original);
-		std::mem::drop(fixed);
-
-		// Copy patch to patch file
-		let filename = format!("{filename}.bsdiff");
-		let file_parts: Vec<&str> = filename.split("/").collect();
-		let patch_file_path = extend_pathbuf_and_return(patch_dest, &file_parts[..]);
-		let mut patch_file_path_dir = patch_file_path.clone();
-		patch_file_path_dir.pop();
-
-		let create_dir_result = std::fs::create_dir_all(patch_file_path_dir);
-		if let Err(create_dir_result) = create_dir_result {
-			return Err((true, create_dir_result.to_string()));
-		}
-
-		let patch_write_result = std::fs::write(patch_file_path.clone(), &patch);
-		if let Err(patch_write_result) = patch_write_result {
-			return Err((true, patch_write_result.to_string()));
-		}
-
-		// NOTE(winter): qbsdiff compresses the patch file already, so we don't need to do it ourselves
-		// Compress patch file
-		//let mut patch_compressed: Vec<u8> = Vec::new();
-		//let compress_result = zstd::stream::copy_encode(&patch[..], &mut patch_compressed, 11);
-		//if compress_result.is_err() {
-		//	return Err((true, compress_result.unwrap_err().to_string()));
-		//}
-
-		//let compressed_write_result = std::fs::write(patch_file_path.clone(), &patch_compressed);
-		//if compressed_write_result.is_err() {
-		//	return Err((true, compressed_write_result.unwrap_err().to_string()));
-		//}
-
-		// Hash patch file (AFTER compression, since qbsdiff does it itself)
-		let patch_hash = format!("{}", blake3::hash(&patch));
+		temp_patch
+			.sync_and_persist(&patch_file_path)
+			.map_err(|e| (true, e.to_string()))?;
 		hashes.insert("patch".to_string(), patch_hash);
 	}
 
 	// Create a compressed copy of the original file
-	if original_hash != "null" {
-		let original_src = original_src.unwrap();
-		let filename = format!("{filename}.zst");
-		let file_parts: Vec<&str> = filename.split("/").collect();
-		let original_compressed_file_path = extend_pathbuf_and_return(original_dest, &file_parts[..]);
-
-		let original_file = std::fs::OpenOptions::new().read(true).open(original_src);
-		if let Err(original_file) = original_file {
-			return Err((true, original_file.to_string()));
-		}
-		let original_file = original_file.unwrap();
-
-		let mut original_compressed_file_path_dir = original_compressed_file_path.clone();
-		original_compressed_file_path_dir.pop();
-
-		let create_dir_result = std::fs::create_dir_all(original_compressed_file_path_dir);
-		if let Err(create_dir_result) = create_dir_result {
-			return Err((true, create_dir_result.to_string()));
-		}
-
-		let original_file_compressed = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(original_compressed_file_path);
-		if let Err(original_file_compressed) = original_file_compressed {
-			return Err((true, original_file_compressed.to_string()));
-		}
-		let original_file_compressed = original_file_compressed.unwrap();
-
-		let compress_result = zstd::stream::copy_encode(original_file, original_file_compressed, 0);
-		if let Err(compress_result) = compress_result {
-			return Err((true, compress_result.to_string()));
-		}
+	if original_hash != "null"
+		&& let Some(original_src) = original_src
+	{
+		let rel = format!("{filename}.zst");
+		let parts: Vec<&str> = rel.split('/').collect();
+		let dst = extend_pathbuf_and_return(original_dest.to_path_buf(), &parts);
+		atomic_compress_file(original_src, &dst).map_err(|e| (true, e))?;
 	}
 
 	// Create compressed copies of fixed symbols
 	if let Some(symbol_src) = symbol_src {
-		let filename = format!("{filename}.sym.zst");
-		let file_parts: Vec<&str> = filename.split("/").collect();
-		let symbol_compressed_file_path = extend_pathbuf_and_return(symbol_dest, &file_parts[..]);
-
-		let symbol_file = std::fs::OpenOptions::new().read(true).open(symbol_src);
-		if let Err(symbol_file) = symbol_file {
-			return Err((true, symbol_file.to_string()));
-		}
-		let symbol_file = symbol_file.unwrap();
-
-		let mut symbol_compressed_file_path_dir = symbol_compressed_file_path.clone();
-		symbol_compressed_file_path_dir.pop();
-
-		let create_dir_result = std::fs::create_dir_all(symbol_compressed_file_path_dir);
-		if let Err(create_dir_result) = create_dir_result {
-			return Err((true, create_dir_result.to_string()));
-		}
-
-		let symbol_file_compressed = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(symbol_compressed_file_path);
-		if let Err(symbol_file_compressed) = symbol_file_compressed {
-			return Err((true, symbol_file_compressed.to_string()));
-		}
-		let symbol_file_compressed = symbol_file_compressed.unwrap();
-
-		let compress_result = zstd::stream::copy_encode(symbol_file, symbol_file_compressed, 0);
-		if let Err(compress_result) = compress_result {
-			return Err((true, compress_result.to_string()));
-		}
+		let rel = format!("{filename}.sym.zst");
+		let parts: Vec<&str> = rel.split('/').collect();
+		let dst = extend_pathbuf_and_return(symbol_dest.to_path_buf(), &parts);
+		atomic_compress_file(symbol_src, &dst).map_err(|e| (true, e))?;
 	}
 
 	hashes.insert("original".to_string(), original_hash);
@@ -259,80 +269,82 @@ fn hash_diff_compress_file(patch_dest: PathBuf, filename: &String, file_paths: &
 	Ok((now.elapsed().as_secs_f64(), hashes))
 }
 
+fn resolve_output_dir(path: &Path) -> io::Result<PathBuf> {
+	if !path.exists() {
+		fs::create_dir_all(path)?;
+	}
+	path_to_canonical_pathbuf(path, false)
+}
+
+fn format_manifest_json(manifest: &Manifest) -> Result<String, String> {
+	let mut buf = Vec::new();
+	let formatter = serde_json::ser::PrettyFormatter::with_indent(b"\t");
+	let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
+	manifest.serialize(&mut ser).map_err(|e| e.to_string())?;
+	let mut json = String::from_utf8(buf).map_err(|e| e.to_string())?;
+	json.push('\n');
+	Ok(json)
+}
+
+fn reset_output_dir(dir: &Path, name: &str) -> Result<(), String> {
+	if dir.exists() {
+		fs::remove_dir_all(dir)
+			.map_err(|error| format!("Failed to remove old {name} dir ({}): {error}", dir.display()))?;
+	}
+	fs::create_dir_all(dir)
+		.map_err(|error| format!("Failed to create new {name} dir ({}): {error}", dir.display()))
+}
+
 pub fn main() {
 	let now = Instant::now();
 
 	println!("{ABOUT}");
 
-	// Parse the args (will also exit if something's wrong with them)
 	let args = Args::parse();
-
-	let original_src = path_to_canonical_pathbuf(&args.original_src, true);
-	let fixed_src = path_to_canonical_pathbuf(&args.fixed_src, true);
-	let patch_dest = path_to_canonical_pathbuf(&args.patch_dest, false);
-	let original_dest = path_to_canonical_pathbuf(&args.original_dest, false);
-	let symbol_dest = path_to_canonical_pathbuf(&args.symbol_dest, false);
-
 	let mut cmd = Args::command();
-	if let Err(original_src) = original_src {
-		cmd.error(
-			ErrorKind::InvalidValue,
-			format!("Original Path (Input): {original_src}"),
-		)
-		.exit();
-	}
 
-	let original_src = original_src.unwrap();
-	let original_src_str = original_src.to_string_lossy();
-	println!("Original Path (Input): {original_src_str}\n");
+	let original_src = match path_to_canonical_pathbuf(&args.original_src, true) {
+		Ok(path) => path,
+		Err(error) => cmd
+			.error(ErrorKind::InvalidValue, format!("Original Path (Input): {error}"))
+			.exit(),
+	};
+	println!("Original Path (Input): {}\n", original_src.display());
 
-	if let Err(fixed_src) = fixed_src {
-		cmd.error(
-			ErrorKind::InvalidValue,
-			format!("Fixed Path (Input): {fixed_src}"),
-		)
-		.exit();
-	}
+	let fixed_src = match path_to_canonical_pathbuf(&args.fixed_src, true) {
+		Ok(path) => path,
+		Err(error) => cmd
+			.error(ErrorKind::InvalidValue, format!("Fixed Path (Input): {error}"))
+			.exit(),
+	};
+	println!("Fixed Path (Input): {}\n", fixed_src.display());
 
-	let fixed_src = fixed_src.unwrap();
-	let fixed_src_str = fixed_src.to_string_lossy();
-	println!("Fixed Path (Input): {fixed_src_str}\n");
+	let patch_dest = match resolve_output_dir(&args.patch_dest) {
+		Ok(path) => path,
+		Err(error) => cmd
+			.error(ErrorKind::InvalidValue, format!("Patch Path (Output): {error}"))
+			.exit(),
+	};
+	println!("Patch Path (Output): {}\n", patch_dest.display());
 
-	if let Err(patch_dest) = patch_dest {
-		cmd.error(
-			ErrorKind::InvalidValue,
-			format!("Patch Path (Output): {patch_dest}"),
-		)
-		.exit();
-	}
+	let original_dest = match resolve_output_dir(&args.original_dest) {
+		Ok(path) => path,
+		Err(error) => cmd
+			.error(
+				ErrorKind::InvalidValue,
+				format!("Original Compressed Path (Output): {error}"),
+			)
+			.exit(),
+	};
+	println!("Original Compressed Path (Output): {}\n", original_dest.display());
 
-	let patch_dest = patch_dest.unwrap();
-	let patch_dest_str = patch_dest.to_string_lossy();
-	println!("Patch Path (Output): {patch_dest_str}\n");
-
-	if let Err(original_dest) = original_dest {
-		cmd.error(
-			ErrorKind::InvalidValue,
-			format!("Original Compressed Path (Output): {original_dest}"),
-		)
-		.exit();
-	}
-
-	let original_dest = original_dest.unwrap();
-	let original_dest_str = original_dest.to_string_lossy();
-	println!("Original Compressed Path (Output): {original_dest_str}\n");
-
-	if let Err(symbol_dest) = symbol_dest {
-		cmd.error(
-			ErrorKind::InvalidValue,
-			format!("Symbol Path (Output): {symbol_dest}"),
-		)
-		.exit();
-	}
-
-	let symbol_dest = symbol_dest.unwrap();
-	let symbol_dest_str = symbol_dest.to_string_lossy();
-	println!("Symbol Path (Output): {symbol_dest_str}\n");
+	let symbol_dest = match resolve_output_dir(&args.symbol_dest) {
+		Ok(path) => path,
+		Err(error) => cmd
+			.error(ErrorKind::InvalidValue, format!("Symbol Path (Output): {error}"))
+			.exit(),
+	};
+	println!("Symbol Path (Output): {}\n", symbol_dest.display());
 
 	if original_src == fixed_src {
 		cmd.error(
@@ -342,149 +354,189 @@ pub fn main() {
 		.exit();
 	}
 
-	if original_dest == fixed_src {
+	// The dest dirs get wiped with remove_dir_all, so none may overlap a source directory or another dest
+	for (dest_name, dest) in [
+		("Patch Dest", &patch_dest),
+		("Original Dest", &original_dest),
+		("Symbol Dest", &symbol_dest),
+	] {
+		if dest.starts_with(&original_src)
+			|| original_src.starts_with(dest)
+			|| dest.starts_with(&fixed_src)
+			|| fixed_src.starts_with(dest)
+		{
+			cmd.error(
+				ErrorKind::ValueValidation,
+				format!("{dest_name} cannot overlap a source directory."),
+			)
+			.exit();
+		}
+	}
+
+	if patch_dest.starts_with(&original_dest)
+		|| original_dest.starts_with(&patch_dest)
+		|| patch_dest.starts_with(&symbol_dest)
+		|| symbol_dest.starts_with(&patch_dest)
+		|| original_dest.starts_with(&symbol_dest)
+		|| symbol_dest.starts_with(&original_dest)
+	{
 		cmd.error(
 			ErrorKind::ValueValidation,
-			"Original Dest cannot match Fixed Source.",
+			"Patch, Original, and Symbol Dest must not overlap.",
 		)
 		.exit();
 	}
 
-	// The dest dirs get wiped with remove_dir_all, so none may overlap a source directory or another dest
-	for (dest_name, dest) in [("Patch Dest", &patch_dest), ("Original Dest", &original_dest), ("Symbol Dest", &symbol_dest)] {
-		if dest.starts_with(&original_src) || original_src.starts_with(dest) || dest.starts_with(&fixed_src) || fixed_src.starts_with(dest) {
-			cmd.error(ErrorKind::ValueValidation, format!("{dest_name} cannot overlap a source directory.")).exit();
+	let Some(manifest_parent) = patch_dest.parent() else {
+		eprintln!("Patch Dest has no parent directory for manifest.json");
+		std::process::exit(1);
+	};
+	let manifest_file_path = manifest_parent.join("manifest.json");
+
+	println!("Deleting Old Patches Dir, Compressed Original Dir, Symbol Dir, and Manifest...");
+	for (dir, label) in [
+		(&patch_dest, "patches"),
+		(&original_dest, "original compressed"),
+		(&symbol_dest, "symbol"),
+	] {
+		if let Err(error) = reset_output_dir(dir, label) {
+			eprintln!("{error}");
+			std::process::exit(1);
 		}
 	}
-
-	if patch_dest.starts_with(&original_dest) || original_dest.starts_with(&patch_dest) || patch_dest.starts_with(&symbol_dest) || symbol_dest.starts_with(&patch_dest) || original_dest.starts_with(&symbol_dest) || symbol_dest.starts_with(&original_dest) {
-		cmd.error(ErrorKind::ValueValidation, "Patch, Original, and Symbol Dest must not overlap.").exit();
-	}
-
-	let mut manifest_file_path = patch_dest.clone();
-	manifest_file_path.pop();
-	let manifest_file_path = extend_pathbuf_and_return(manifest_file_path, &["manifest.json"]);
-
-	println!("Deleting Old Patches Dir, Compressed Original Dir, and Manifest...");
-
-	let remove_result = std::fs::remove_dir_all(&patch_dest);
-	if let Err(remove_result) = remove_result {
-		println!("Failed to remove old patches dir: {remove_result}");
-	}
-
-	let create_result = std::fs::create_dir(&patch_dest);
-	if let Err(create_result) = create_result {
-		println!("Failed to create new patches dir: {create_result}");
-	}
-
-	let remove_result = std::fs::remove_dir_all(&original_dest);
-	if let Err(remove_result) = remove_result {
-		println!("Failed to remove old original compressed dir: {remove_result}");
-	}
-
-	let create_result = std::fs::create_dir(&original_dest);
-	if let Err(create_result) = create_result {
-		println!("Failed to create new original compressed dir: {create_result}");
-	}
-
-	let remove_result = std::fs::remove_dir_all(&symbol_dest);
-	if let Err(remove_result) = remove_result {
-		println!("Failed to remove old symbol dir: {remove_result}");
-	}
-
-	let create_result = std::fs::create_dir(&symbol_dest);
-	if let Err(create_result) = create_result {
-		println!("Failed to create new symbol dir: {create_result}");
-	}
-
-	let remove_result = std::fs::remove_file(&manifest_file_path);
-	if let Err(remove_result) = remove_result {
-		println!("Failed to remove old manifest: {remove_result}");
+	if manifest_file_path.exists()
+		&& let Err(error) = fs::remove_file(&manifest_file_path)
+	{
+		eprintln!("Failed to remove old manifest: {error}");
+		std::process::exit(1);
 	}
 
 	println!("\n*** GENERATING PATCH FILES ***\n");
 
 	let mut files: HashMap<String, HashMap<String, PathBuf>> = HashMap::new();
-	get_files_recursive("original", "".to_string(), &mut files, original_src);
-	get_files_recursive("fixed", "".to_string(), &mut files, fixed_src);
+	if let Err(error) = get_files_recursive("original", "", &mut files, &original_src) {
+		eprintln!("{error}");
+		std::process::exit(1);
+	}
+	if let Err(error) = get_files_recursive("fixed", "", &mut files, &fixed_src) {
+		eprintln!("{error}");
+		std::process::exit(1);
+	}
 
 	let manifest: Mutex<Manifest> = Mutex::new(IndexMap::new());
+	let fatal_errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 	files.par_iter().for_each(|(filename, file_paths)| {
-		let result = hash_diff_compress_file(patch_dest.clone(), filename, file_paths, original_dest.clone(), symbol_dest.clone());
-
-		match result {
+		match hash_diff_compress_file(&patch_dest, filename, file_paths, &original_dest, &symbol_dest)
+		{
 			Ok((time, hashes)) => {
-				println!("\t{filename}\n\t\tTook {time} second(s)");
+				println!("\t{filename}\n\t\tTook {time:.3} second(s)");
 
-				let file_parts: Vec<&str> = filename.split("/").collect();
+				let file_parts: Vec<&str> = filename.split('/').collect();
 				let platform = file_parts[0].to_string();
 				let gmod_branch = file_parts[1].to_string();
-				let filename = file_parts[2..].join("/");
+				let rel_name = file_parts[2..].join("/");
 
-				let mut manifest_locked = manifest.lock().unwrap();
-
-				let mut platform_branches = manifest_locked.get_mut(&platform);
-				if platform_branches.is_none() {
-					manifest_locked.insert(platform.clone(), IndexMap::new());
-					platform_branches = manifest_locked.get_mut(&platform);
-				}
-				let platform_branches = platform_branches.unwrap();
-
-				let mut platform_branch_files = platform_branches.get_mut(&gmod_branch);
-				if platform_branch_files.is_none() {
-					platform_branches.insert(gmod_branch.clone(), IndexMap::new());
-					platform_branch_files = platform_branches.get_mut(&gmod_branch);
-				}
-				let platform_branch_files = platform_branch_files.unwrap();
-
-				platform_branch_files.insert(filename, hashes);
+				let mut manifest_locked = manifest.lock().unwrap_or_else(|e| e.into_inner());
+				manifest_locked
+					.entry(platform)
+					.or_default()
+					.entry(gmod_branch)
+					.or_default()
+					.insert(rel_name, hashes);
 			},
 			Err((fatal, error_string)) => {
 				println!("\t{filename}\n\t\t{error_string}");
-
 				if fatal {
-					println!("\t\tFATAL ERROR, EXITING...\n");
-					std::process::exit(1);
+					fatal_errors
+						.lock()
+						.unwrap_or_else(|e| e.into_inner())
+						.push(format!("{filename}: {error_string}"));
 				}
-			}
+			},
 		}
 	});
 
-	let mut manifest_guard = manifest.lock().unwrap();
-
-	// Sort file names alphabetically so Git doesn't think it changes every time we generate it
-	// TODO: Generic recursive function?
-	for (_, map) in manifest_guard.iter_mut() {
-		for (_, map) in map.iter_mut() {
-			for (_, map) in map.iter_mut() {
-				map.sort_unstable_keys();
-			}
-			map.sort_unstable_keys();
+	let fatal_errors = fatal_errors.into_inner().unwrap_or_else(|e| e.into_inner());
+	if !fatal_errors.is_empty() {
+		eprintln!("\n*** FATAL ERRORS ({}) ***", fatal_errors.len());
+		for err in &fatal_errors {
+			eprintln!("\t{err}");
 		}
-		map.sort_unstable_keys();
+		std::process::exit(1);
 	}
-	manifest_guard.sort_unstable_keys();
 
-	let manifest = manifest_guard.deref();
+	let mut manifest = manifest.into_inner().unwrap_or_else(|e| e.into_inner());
+	for branches in manifest.values_mut() {
+		for files_map in branches.values_mut() {
+			for hashes in files_map.values_mut() {
+				hashes.sort_unstable_keys();
+			}
+			files_map.sort_unstable_keys();
+		}
+		branches.sort_unstable_keys();
+	}
+	manifest.sort_unstable_keys();
 
 	println!("\n*** GENERATING MANIFEST JSON ***\n");
 
-	// Replace the stupid double-space indentation with proper tabbed indentation
-	// Also add newline at the end to make Git happy
-	let mut buf = Vec::new();
-	let formatter = serde_json::ser::PrettyFormatter::with_indent(b"	");
-	let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
-	manifest.serialize(&mut ser).unwrap();
-	let mut manifest_json = unsafe {
-		String::from_utf8_unchecked(buf)
+	let manifest_json = match format_manifest_json(&manifest) {
+		Ok(json) => json,
+		Err(error) => {
+			eprintln!("Failed to serialize manifest JSON: {error}");
+			std::process::exit(1);
+		},
 	};
 
-	manifest_json += "\n";
+	let write_res = (|| -> io::Result<()> {
+		let mut temp = TempFile::new_in(manifest_parent, "manifest")?;
+		temp.file_mut().write_all(manifest_json.as_bytes())?;
+		temp.sync_and_persist(&manifest_file_path)
+	})();
 
-	let write_result = std::fs::write(manifest_file_path.clone(), &manifest_json);
-	write_result.unwrap();
+	if let Err(error) = write_res {
+		eprintln!("Failed to write manifest.json: {error}");
+		std::process::exit(1);
+	}
 
-	let now = now.elapsed().as_secs_f64();
-	println!("Patch generation complete! Took {now} second(s).");
+	println!(
+		"Patch generation complete! Took {:.3} second(s).",
+		now.elapsed().as_secs_f64()
+	);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn mach_o_detection_handles_thin_universal_and_rejects_java_class() {
+		assert!(is_mach_o_executable(&[0xCF, 0xFA, 0xED, 0xFE, 0, 0, 0, 0])); // 64-bit LE
+		assert!(is_mach_o_executable(&[0xCE, 0xFA, 0xED, 0xFE, 0, 0, 0, 0])); // 32-bit LE
+		assert!(is_mach_o_executable(&[0xFE, 0xED, 0xFA, 0xCF, 0, 0, 0, 0])); // 64-bit BE
+		assert!(is_mach_o_executable(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 2])); // Fat BE (2 arches)
+		assert!(is_mach_o_executable(&[0xBE, 0xBA, 0xFE, 0xCA, 2, 0, 0, 0])); // Fat LE (2 arches)
+		// Java class file (minor=0, major=52 -> 0x00000034 = 52)
+		assert!(!is_mach_o_executable(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52]));
+		assert!(!is_mach_o_executable(&[0x00, 0x01, 0x02]));
+	}
+
+	#[test]
+	fn manifest_json_uses_tabs_and_trailing_newline() {
+		let mut manifest: Manifest = IndexMap::new();
+		manifest
+			.entry("macos".to_string())
+			.or_default()
+			.entry("x86-64".to_string())
+			.or_default()
+			.insert(
+				"hl2_osx".to_string(),
+				IndexMap::from([("fixed".to_string(), "abc".to_string())]),
+			);
+		let json = format_manifest_json(&manifest).unwrap();
+		assert!(json.contains("\t\"x86-64\""));
+		assert!(json.ends_with('\n'));
+		let reparsed: Manifest = serde_json::from_str(&json).unwrap();
+		assert_eq!(reparsed["macos"]["x86-64"]["hl2_osx"]["fixed"], "abc");
+	}
 }

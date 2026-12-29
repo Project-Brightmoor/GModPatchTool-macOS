@@ -1,19 +1,29 @@
-// https://stackoverflow.com/a/65393488
 use std::{
 	fs,
 	io::{self, Read},
+	path::PathBuf,
 };
 
 fn main() -> io::Result<()> {
+	let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| ".".into()));
+	let logo_path = manifest_dir.join("GModPatchToolLogo.png");
+
+	println!("cargo::rerun-if-changed={}", logo_path.display());
+	println!("cargo::rerun-if-changed={}", manifest_dir.join("GModPatchToolLogo.ico").display());
+	println!("cargo::rerun-if-changed={}", manifest_dir.join("gmodpatchtool.exe.manifest").display());
+	println!("cargo::rerun-if-changed={}", manifest_dir.join("fonts/JetBrainsMono-Medium.ttf").display());
+	println!("cargo::rerun-if-changed={}", manifest_dir.join("fonts/JetBrainsMono-Bold.ttf").display());
+
 	let mut buffer = [0; 8];
 	{
-		let mut file = fs::File::open("./GModPatchToolLogo.png")?;
+		let mut file = fs::File::open(&logo_path)?;
 		file.read_exact(&mut buffer)?;
 	}
 	if buffer.starts_with(b"version ") {
 		println!("cargo::error=LFS files have not been checked out properly");
 	}
 
+	// Host cfg is required because winresource is only listed in target.'cfg(windows)'.build-dependencies
 	#[cfg(target_os = "windows")]
 	if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
 		// HACK: Since we aren't using SemVer "correctly" and FILEVERSION only supports 16 bits per version point, we've gotta break it out
@@ -30,7 +40,6 @@ fn main() -> io::Result<()> {
 		version |= version_day << 16;
 
 		winresource::WindowsResource::new()
-			// This path can be absolute, or relative to your crate root.
 			.set_icon("GModPatchToolLogo.ico")
 			.set_language(0x0009) // English
 			.set_version_info(winresource::VersionInfo::FILEVERSION, version)

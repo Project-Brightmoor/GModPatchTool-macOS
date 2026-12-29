@@ -1,0 +1,2 @@
+"CFBundleDisplayName" = "GModPatchTool";
+"NSRemovableVolumesUsageDescription" = "GModPatchTool нужен доступ к съёмным дискам для поиска и патчинга библиотек Steam с Garry's Mod.";

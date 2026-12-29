@@ -44,8 +44,20 @@
   - See [#188](https://github.com/solsticegamestudios/GModPatchTool/issues/188) for why we don't turn these on by default
 
 ### macOS
-- Pre-warms [Rosetta](https://en.wikipedia.org/wiki/Rosetta_(software)) translations of the patched libraries on Apple Silicon so they don't stall GMod's first launch
-  - You can skip this by using the `--skip-rosetta-prewarm` argument when running the tool
+- Native SwiftUI macOS 27.3+ interface (`macos/App`) paired with the universal2 (`arm64` + `x86_64`) Rust patching engine (`gmodpatchtool-core`).
+- Atomic temp-file + `rename` replacement for Mach-O binaries, quarantine attribute cleanup, and conditional ad-hoc re-signing preserving entitlements.
+- Pre-warms [Rosetta](https://en.wikipedia.org/wiki/Rosetta_(software)) translations only for libraries patched during the current run, each in an isolated subprocess (skip with `--skip-rosetta-prewarm`).
+- Built-in clean-exit helper to terminate hung `gmod` / `hl2_osx` / `gmod Helper*` processes and remove stale CEF `Singleton*` lockfiles without touching `addons/`, `cfg/`, `data/`, or `workshop/`.
+- Build from source (requires Rust with `aarch64-apple-darwin` and `x86_64-apple-darwin` targets, `git-lfs`, and Xcode Command Line Tools):
+  ```sh
+  CREATE_DMG=1 ./scripts/package-macos.sh universal
+  ```
+- Ad-hoc signed builds require stripping the quarantine flag after download:
+  ```sh
+  xattr -cr /Applications/GModPatchTool.app
+  ```
+- Additional CLI flags in this fork: `--check-only` (inspect without downloading or writing) and `--json-events` (newline-delimited JSON progress output).
+- This fork preserves the upstream **GPL-3.0-only** license and Solstice Game Studios copyright; Garry's Mod and Steam are trademarks of Facepunch Studios and Valve Corporation.
 
 # ❓ Players: How to Install / Use
 Download the **[Latest Release](https://github.com/solsticegamestudios/GModPatchTool/releases)** and run the application.

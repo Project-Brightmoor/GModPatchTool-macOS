@@ -1,0 +1,2 @@
+"CFBundleDisplayName" = "GModPatchTool";
+"NSRemovableVolumesUsageDescription" = "GModPatchTool needs access to removable drives to locate and patch Steam libraries containing Garry's Mod.";
